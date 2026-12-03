@@ -88,7 +88,7 @@ jobs:
       CI_ISAAC_ROS_IMAGE: ${{ matrix.isaac_ros_image }}
       CI_SNAPSHOT_ID: ${{ inputs.snapshot_id }}
       CI_REPOSITORY_NAME: ${{ github.event.repository.name }}
-      CI_EXTRA_ROSDEPS_REVISION: "4c394405b26779de8bd8e3d980a83543ae2a49b1"
+      CI_EXTRA_ROSDEPS_REVISION: "108b2e461f6c8dd5c0b59e321d19835a7d901a7a"
       CI_APT_REPOSITORY_URL: >-
         ${{ startsWith(github.event.repository.name, 'validation-') &&
         inputs.validation_apt_repository_url ||
