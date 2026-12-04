@@ -88,7 +88,7 @@ jobs:
       CI_ISAAC_ROS_IMAGE: ${{ matrix.isaac_ros_image }}
       CI_SNAPSHOT_ID: ${{ inputs.snapshot_id }}
       CI_REPOSITORY_NAME: ${{ github.event.repository.name }}
-      CI_EXTRA_ROSDEPS_REVISION: "a58086c3b162301c6cece4447233b277fced63e0"
+      CI_EXTRA_ROSDEPS_REVISION: "905b6189baddbfdbf7dc1b9480da168ce91f9ece"
       CI_APT_REPOSITORY_URL: >-
         ${{ startsWith(github.event.repository.name, 'validation-') &&
         inputs.validation_apt_repository_url ||
@@ -321,6 +321,19 @@ jobs:
           fi
 
           install -d "$setup_dir" "$logs"
+          installed_packages() {
+            dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\n' \
+              | awk -F '\t' '$1 == "installed" { print $2 "\t" $3 }'
+          }
+          record_dependency_failure() {
+            dependency_status=$?
+            if (( dependency_status != 0 )); then
+              installed_packages > "$logs/$CI_PLATFORM-debians.tsv" || true
+              apt-cache policy > "$logs/$CI_PLATFORM-apt-policy.txt" || true
+            fi
+            exit "$dependency_status"
+          }
+          trap record_dependency_failure EXIT
           curl -fsSL https://isaac.download.nvidia.com/isaac-ros/repos.key \
             --output "$repository_key"
           printf "%s  %s\n" "$CI_REPOSITORY_KEY_SHA256" "$repository_key" \
@@ -456,12 +469,113 @@ jobs:
             sort -o "$skipped_assets_log" "$skipped_assets_log"
           fi
 
+          repository_index_uri="${apt_repository_url}/dists/${CI_DEBIAN_DIST}/main/binary-${CI_DEBIAN_ARCH}/Packages"
+          snapshot_index="$(
+            # shellcheck disable=SC2016
+            apt-get indextargets \
+              --format '$(URI) $(FILENAME)' \
+              'Created-By: Packages' \
+              | awk -v uri="$repository_index_uri" '
+                  BEGIN { gsub("^file:/+", "file:/", uri) }
+                  {
+                    candidate = $1
+                    gsub("^file:/+", "file:/", candidate)
+                    if (candidate == uri) {
+                      print $2
+                      exit
+                    }
+                  }
+                '
+          )"
+          if [[ -z "$snapshot_index" || ! -r "$snapshot_index" ]]; then
+            echo "APT did not cache $repository_index_uri" >&2
+            exit 1
+          fi
+          case "$snapshot_index" in
+            *.gz) gzip -dc -- "$snapshot_index" ;;
+            *.lz4) lz4 -dc -- "$snapshot_index" ;;
+            *.xz) xz -dc -- "$snapshot_index" ;;
+            *) cat -- "$snapshot_index" ;;
+          esac \
+            | awk '
+                /^Package: / { package = $2 }
+                /^Version: / && package != "" {
+                  print package "\t" $2
+                }
+              ' \
+            | sort -u \
+            > "$setup_dir/snapshot-versions.tsv"
+          cp "$setup_dir/snapshot-versions.tsv" "$logs/$CI_PLATFORM-snapshot-versions.tsv"
+
+          if [[ "$CI_REPOSITORY_NAME" == validation-* ]]; then
+            # Pin build dependencies present in the snapshot. Test-only ROS
+            # dependencies may still come from the configured fallback repo.
+            awk -F '\t' '
+                $1 ~ /^ros-lyrical-/ {
+                  print "Package: " $1 "\nPin: version " $2 "\nPin-Priority: 1000\n"
+                }
+              ' "$setup_dir/snapshot-versions.tsv" \
+              > "$setup_dir/ros-lock.pref"
+            sudo install -m 0644 "$setup_dir/ros-lock.pref" \
+              /etc/apt/preferences.d/00-isaac-ros-ci-ros-lock.pref
+            installed_packages > "$logs/$CI_PLATFORM-ros-before-alignment.tsv"
+            mapfile -t installed_ros < <(
+              awk -F '\t' '
+                  FNR == NR { versions[$1] = $2; next }
+                  {
+                    package = $1
+                    sub(/:.*/, "", package)
+                    if (package ~ /^ros-lyrical-/ && package in versions)
+                      print $1 "=" versions[package]
+                  }
+                ' "$setup_dir/snapshot-versions.tsv" \
+                "$logs/$CI_PLATFORM-ros-before-alignment.tsv"
+            )
+            if (( ${#installed_ros[@]} == 0 )); then
+              echo "No installed ROS packages matched the dependency snapshot" >&2
+              exit 1
+            fi
+            sudo apt-get install -y --allow-downgrades --no-remove \
+              --no-install-recommends "${installed_ros[@]}"
+          fi
+
           rosdep update
           rosdep install \
             --from-paths "$source_root" \
             --ignore-src \
             --rosdistro "$ROS_DISTRO" \
             -y
+
+          installed_packages | sort > "$logs/${CI_PLATFORM}-debians.tsv"
+          apt-cache policy > "$logs/${CI_PLATFORM}-apt-policy.txt"
+
+          if [[ "$CI_REPOSITORY_NAME" == validation-* ]]; then
+            # Check the complete installed build cohort once after rosdep.
+            # Keep unrelated fallback packages visible without rejecting them.
+            awk -F '\t' -v native_arch="$CI_DEBIAN_ARCH" \
+              -v fallback="$logs/$CI_PLATFORM-ros-fallback.tsv" '
+                FNR == NR { expected[$1] = $2; next }
+                {
+                  package = $1
+                  sub(/:.*/, "", package)
+                  if (package !~ /^ros-lyrical-/) next
+                  if (!(package in expected)) { print $0 > fallback; next }
+                  if (index($1, ":") && $1 != package ":" native_arch) {
+                    print $1 "; expected architecture " native_arch > "/dev/stderr"
+                    failed = 1
+                    next
+                  }
+                  if (expected[package] != $2) {
+                    print package "=" $2 "; snapshot requires " expected[package] > "/dev/stderr"
+                    failed = 1
+                  }
+                }
+                END { exit failed }
+              ' "$setup_dir/snapshot-versions.tsv" "$logs/$CI_PLATFORM-debians.tsv"
+            python3 "$validation_environment/ros_dependency_lock.py" smoke \
+              --prefix "/opt/ros/$ROS_DISTRO" \
+              | tee "$logs/$CI_PLATFORM-ros-typesupport.log"
+          fi
 
           command -v nvcc
           cat > "$setup_dir/cuda-stream-check.cu" <<'ISAAC_ROS_CUDA_CHECK'
@@ -525,48 +639,6 @@ jobs:
           fi
           "${cuda_check_command[@]}" \
             | tee "$logs/$CI_PLATFORM-cuda-stream-check.log"
-
-          dpkg-query -W -f='${binary:Package}\t${Version}\n' \
-            | sort \
-            > "$logs/${CI_PLATFORM}-debians.tsv"
-          apt-cache policy > "$logs/${CI_PLATFORM}-apt-policy.txt"
-
-          repository_index_uri="${apt_repository_url}/dists/${CI_DEBIAN_DIST}/main/binary-${CI_DEBIAN_ARCH}/Packages"
-          snapshot_index="$(
-            # shellcheck disable=SC2016
-            apt-get indextargets \
-              --format '$(URI) $(FILENAME)' \
-              'Created-By: Packages' \
-              | awk -v uri="$repository_index_uri" '
-                  BEGIN { gsub("^file:/+", "file:/", uri) }
-                  {
-                    candidate = $1
-                    gsub("^file:/+", "file:/", candidate)
-                    if (candidate == uri) {
-                      print $2
-                      exit
-                    }
-                  }
-                '
-          )"
-          if [[ -z "$snapshot_index" || ! -r "$snapshot_index" ]]; then
-            echo "APT did not cache $repository_index_uri" >&2
-            exit 1
-          fi
-          case "$snapshot_index" in
-            *.gz) gzip -dc -- "$snapshot_index" ;;
-            *.lz4) lz4 -dc -- "$snapshot_index" ;;
-            *.xz) xz -dc -- "$snapshot_index" ;;
-            *) cat -- "$snapshot_index" ;;
-          esac \
-            | awk '
-                /^Package: / { package = $2 }
-                /^Version: / && package != "" {
-                  print package "\t" $2
-                }
-              ' \
-            | sort -u \
-            > "$setup_dir/snapshot-versions.tsv"
 
           validation_debs="$logs/${CI_PLATFORM}-validation-debians.tsv"
           : > "$validation_debs"
